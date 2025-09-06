@@ -2,150 +2,77 @@
 pragma solidity ^0.8.0;
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 
-interface IOrcaSol {
-    function mint(address to, uint256 amount) external;
-}
+contract StakingContract is ReentrancyGuard {
+    IERC20 public vcoin;
+    uint256 public totalAmount;
 
-contract StakingContract is Ownable {
-    IERC20 public stakingToken;
-    IOrcaSol public rewardToken;
-
-    uint256 public rewardRatePerDay = 1; // 1% daily
-    uint256 constant SECONDS_IN_DAY = 86400;
-
-    struct StakeRecord {
+    struct StakingInfo {
         uint256 amount;
-        uint256 timestamp; // when staked or last reward claimed for this record
+        uint256 stakingTime;
     }
 
-    // User address => list of stakes
-    mapping(address => StakeRecord[]) public stakes;
+    mapping(address => StakingInfo) public stakes;
 
-    event Staked(address indexed user, uint256 amount);
-    event Unstaked(address indexed user, uint256 amount);
-    event RewardClaimed(address indexed user, uint256 reward);
+    event Staked(address indexed user, uint256 amount, uint256 time);
+    event Unstaked(address indexed user, uint256 amount, uint256 reward, uint256 time);
+    event RewardClaimed(address indexed user, uint256 reward, uint256 time);
 
-    constructor(address _stakingToken, address _rewardToken) Ownable(msg.sender) {
-        stakingToken = IERC20(_stakingToken);
-        rewardToken = IOrcaSol(_rewardToken);
+    constructor(address _token) {
+        vcoin = IERC20(_token);
     }
 
-    function setRewardRate(uint256 _newRate) external onlyOwner {
-        rewardRatePerDay = _newRate;
+
+    function stake(uint256 _amount) external nonReentrant {
+        require(_amount > 0, "Amount must be greater than zero");
+        require(vcoin.transferFrom(msg.sender, address(this), _amount), "Stake transfer failed");
+
+        stakes[msg.sender].amount += _amount;
+        stakes[msg.sender].stakingTime = block.timestamp;
+
+        totalAmount += _amount;
+
+        emit Staked(msg.sender, _amount, block.timestamp);
     }
 
-    function stake(uint256 amount) external {
-        require(amount > 0, "Amount must be > 0");
+    function calculateReward(address user) public view returns (uint256) {
+        StakingInfo memory info = stakes[user];
+        if (info.amount == 0) return 0;
 
-        stakingToken.transferFrom(msg.sender, address(this), amount);
+        uint256 time = block.timestamp - info.stakingTime;
+        uint256 daysStaked = time / 1 days;
 
-        // Add a new stake record with current timestamp
-        stakes[msg.sender].push(StakeRecord({
-            amount: amount,
-            timestamp: block.timestamp
-        }));
+        uint256 rewardRate = 10; // 10%
+        uint256 reward = (info.amount * rewardRate * daysStaked) / 100;
 
-        emit Staked(msg.sender, amount);
+        return reward;
     }
 
-    function unstake(uint256 amount) external {
-        require(amount > 0, "Amount must be > 0");
+    function claimReward() external nonReentrant {
+        uint256 reward = calculateReward(msg.sender);
+        require(reward > 0, "No rewards to claim");
 
-        uint256 totalStaked = getTotalStaked(msg.sender);
-        require(totalStaked >= amount, "Not enough staked");
+        stakes[msg.sender].stakingTime = block.timestamp; 
+        require(vcoin.transfer(msg.sender, reward), "Reward transfer failed");
 
-        // Claim rewards before unstaking
-        _claimReward(msg.sender);
-
-        uint256 remaining = amount;
-        StakeRecord[] storage userStakes = stakes[msg.sender];
-
-        // Remove tokens from oldest stakes first (FIFO)
-        uint256 i = 0;
-        while (remaining > 0 && i < userStakes.length) {
-            StakeRecord storage record = userStakes[i];
-
-            if (record.amount <= remaining) {
-                // Remove entire stake record
-                remaining -= record.amount;
-                record.amount = 0;
-            } else {
-                // Partial removal
-                record.amount -= remaining;
-                remaining = 0;
-            }
-            i++;
-        }
-
-        // Clean up zero-amount stakes to save gas in future
-        _cleanupZeroAmountStakes(msg.sender);
-
-        stakingToken.transfer(msg.sender, amount);
-        emit Unstaked(msg.sender, amount);
+        emit RewardClaimed(msg.sender, reward, block.timestamp);
     }
 
-    function claimReward() external {
-        _claimReward(msg.sender);
-    }
+    function unStake() external nonReentrant {
+        StakingInfo memory info = stakes[msg.sender];
+        require(info.amount > 0, "Nothing staked");
 
-    function _claimReward(address user) internal {
-        StakeRecord[] storage userStakes = stakes[user];
-        require(userStakes.length > 0, "No stakes");
+        uint256 reward = calculateReward(msg.sender);
+        uint256 unstakeAmount = info.amount;
 
-        uint256 totalReward = 0;
+        totalAmount -= unstakeAmount;
 
-        for (uint256 i = 0; i < userStakes.length; i++) {
-            StakeRecord storage record = userStakes[i];
+        stakes[msg.sender].amount = 0;
+        stakes[msg.sender].stakingTime = 0;
 
-            if (record.amount == 0) continue; // skip empty stakes
+        require(vcoin.transfer(msg.sender, unstakeAmount + reward), "Unstake transfer failed");
 
-            uint256 stakingDuration = block.timestamp - record.timestamp;
-            uint256 daysStaked = stakingDuration / SECONDS_IN_DAY;
-
-            if (daysStaked > 0) {
-                uint256 reward = (record.amount * rewardRatePerDay * daysStaked) / 100;
-                totalReward += reward;
-
-                // Reset timestamp to now so rewards are not double counted
-                record.timestamp = block.timestamp;
-            }
-        }
-
-        require(totalReward > 0, "No rewards available");
-
-        rewardToken.mint(user, totalReward);
-        emit RewardClaimed(user, totalReward);
-    }
-
-    // View function to get total staked by user
-    function getTotalStaked(address user) public view returns (uint256) {
-        StakeRecord[] storage userStakes = stakes[user];
-        uint256 total = 0;
-        for (uint256 i = 0; i < userStakes.length; i++) {
-            total += userStakes[i].amount;
-        }
-        return total;
-    }
-
-    // Internal cleanup function to remove zero-amount stakes from array
-    function _cleanupZeroAmountStakes(address user) internal {
-        StakeRecord[] storage userStakes = stakes[user];
-        uint256 length = userStakes.length;
-
-        uint256 writeIndex = 0;
-        for (uint256 readIndex = 0; readIndex < length; readIndex++) {
-            if (userStakes[readIndex].amount > 0) {
-                if (writeIndex != readIndex) {
-                    userStakes[writeIndex] = userStakes[readIndex];
-                }
-                writeIndex++;
-            }
-        }
-        // Delete extra elements from the end
-        while (userStakes.length > writeIndex) {
-            userStakes.pop();
-        }
+        emit Unstaked(msg.sender, unstakeAmount, reward, block.timestamp);
     }
 }
